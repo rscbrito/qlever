@@ -53,6 +53,7 @@ int main(int argc, char** argv) {
   bool noPatterns;
   bool onlyPsoAndPosPermutations;
   bool persistUpdates;
+  std::string namedResultCacheFile;
   std::vector<std::string> preloadMaterializedViews;
 
   ad_utility::MemorySize memoryMaxSize;
@@ -149,6 +150,13 @@ int main(int argc, char** argv) {
   add("persist-updates", po::bool_switch(&persistUpdates),
       "If set, then SPARQL UPDATES will be persisted on disk. Otherwise they "
       "will be lost when the engine is stopped");
+  add("named-result-cache-file",
+      po::value<std::string>(&namedResultCacheFile),
+      "A file in which the named result cache (results pinned with "
+      "`pin-result-with-name`, including their geo index) is persisted. If the "
+      "file exists and matches the index, the cache is restored from it when "
+      "the server starts. The file is written by the restricted command "
+      "`cmd=persist-named-cache`.");
   add("syntax-test-mode",
       optionFactory.getProgramOption<&RuntimeParameters::syntaxTestMode_>(),
       "Make several query patterns that are syntactially valid, but otherwise "
@@ -208,6 +216,9 @@ int main(int argc, char** argv) {
   try {
     Server server(port, numSimultaneousQueries, memoryMaxSize,
                   std::move(accessToken), noAccessCheck, !noPatterns);
+    if (!namedResultCacheFile.empty()) {
+      server.setNamedResultCacheFile(namedResultCacheFile);
+    }
     server.run(indexBasename, text, !noPatterns, !onlyPsoAndPosPermutations,
                persistUpdates, preloadMaterializedViews);
   } catch (const std::exception& e) {

@@ -75,6 +75,16 @@ class Server {
   Index& index() { return index_; }
   const Index& index() const { return index_; }
 
+  // Set a file in which the `NamedResultCache` (e.g. a result pinned with
+  // `pin-result-with-name`, including its geo index) is persisted. If the file
+  // exists and matches the loaded index when the server starts, the cache is
+  // restored from it, otherwise the server starts with an empty cache and
+  // logs the reason. The cache is written to the file by the command
+  // `cmd=persist-named-cache`. Has to be called before `run`.
+  void setNamedResultCacheFile(std::string file) {
+    namedResultCacheFile_ = std::move(file);
+  }
+
   // Get server statistics.
   json composeStatsJson() const;
   json composeCacheStatsJson() const;
@@ -99,6 +109,25 @@ class Server {
   ad_utility::websocket::QueryRegistry queryRegistry_{};
 
   bool enablePatternTrick_;
+
+  // See `setNamedResultCacheFile`.
+  std::optional<std::string> namedResultCacheFile_;
+
+  // A string that identifies the loaded index and this build of QLever. A
+  // persisted `NamedResultCache` refers to the `Id`s of the index it was
+  // created from and is only valid for exactly that index and format.
+  std::string namedResultCacheFingerprint() const;
+
+  // Restore the `NamedResultCache` from `namedResultCacheFile_`. Never throws:
+  // if the file is missing, incompatible or corrupt, this is logged and the
+  // cache stays empty. Returns true iff the cache was restored.
+  bool restoreNamedResultCache();
+
+  // Atomically write the `NamedResultCache` to `namedResultCacheFile_`: the
+  // data is written to a temporary file in the same directory, which is
+  // renamed to `namedResultCacheFile_` once it is complete. Returns the size
+  // of the written file in bytes.
+  size_t persistNamedResultCache() const;
 
   /// Non-owning reference to the `QueryHub` instance living inside
   /// the `WebSocketHandler` created for `HttpServer`.

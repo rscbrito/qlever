@@ -12,6 +12,10 @@
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_join.h>
 
+#include <unistd.h>
+
+#include <chrono>
+#include <filesystem>
 #include <sstream>
 #include <string>
 #include <variant>
@@ -23,6 +27,7 @@
 #include "engine/GraphStoreProtocol.h"
 #include "engine/HttpError.h"
 #include "engine/MaterializedViews.h"
+#include "engine/NamedResultCacheSerializer.h"
 #include "engine/QueryExecutionContext.h"
 #include "engine/QueryPlanner.h"
 #include "engine/SparqlProtocol.h"
@@ -32,6 +37,7 @@
 #include "util/AsioHelpers.h"
 #include "util/Exception.h"
 #include "util/MemorySize/MemorySize.h"
+#include "util/Serializer/FileSerializer.h"
 #include "util/ParseableDuration.h"
 #include "util/TimeTracer.h"
 #include "util/TypeIdentity.h"
@@ -94,6 +100,10 @@ void Server::initialize(const std::string& indexBaseName, bool useText,
   }
 
   materializedViewsManager_.setOnDiskBase(indexBaseName);
+
+  if (namedResultCacheFile_.has_value()) {
+    restoreNamedResultCache();
+  }
 
   // Preload materialized views as requested by the user. This is done in a
   // try-catch block to prevent an exception during loading of a view from
@@ -434,6 +444,24 @@ CPP_template_def(typename RequestT, typename ResponseT)(
     logCommand(cmd, "clear the cache for named results");
     namedResultCache_.clear();
     response = createJsonResponse(composeCacheStatsJson(), request);
+  } else if (auto cmd = checkParameter("cmd", "persist-named-cache")) {
+    requireValidAccessToken("persist-named-cache");
+    logCommand(cmd, "persist the cache for named results");
+    if (!namedResultCacheFile_.has_value()) {
+      throw std::runtime_error(
+          "Persisting the named result cache requires the option "
+          "`--named-result-cache-file` to be set");
+    }
+    // The writing can take a while and must not block the HTTP threads.
+    auto handle = std::make_shared<ad_utility::CancellationHandle<>>();
+    auto coroutine = computeInNewThread(
+        queryThreadPool_, [this] { return this->persistNamedResultCache(); },
+        handle);
+    auto numBytes = co_await std::move(coroutine);
+    auto stats = composeCacheStatsJson();
+    stats["named-result-cache-file"] = namedResultCacheFile_.value();
+    stats["named-result-cache-file-bytes"] = numBytes;
+    response = createJsonResponse(stats, request);
   } else if (auto cmd = checkParameter("cmd", "clear-delta-triples")) {
     requireValidAccessToken("clear-delta-triples");
     logCommand(cmd, "clear delta triples");
@@ -803,6 +831,119 @@ nlohmann::json Server::composeStatsJson() const {
   return result;
 }
 
+// _____________________________________________________________________________
+namespace {
+// Markers at the beginning and the end of a persisted `NamedResultCache`. The
+// end marker makes sure that a truncated file is never accepted.
+constexpr std::string_view namedResultCacheFileBegin =
+    "QLEVER-NAMED-RESULT-CACHE";
+constexpr std::string_view namedResultCacheFileEnd =
+    "QLEVER-NAMED-RESULT-CACHE-END";
+}  // namespace
+
+// _____________________________________________________________________________
+std::string Server::namedResultCacheFingerprint() const {
+  const auto& base = index_.getOnDiskBase();
+  std::error_code ec;
+  auto psoSize = std::filesystem::file_size(base + ".index.pso", ec);
+  AD_CONTRACT_CHECK(!ec, "Could not determine the size of the PSO permutation");
+  auto numTriples = index_.numTriples();
+  return absl::StrCat("qlever=", qlever::version::GitShortHash,
+                      ";index-qlever=", index_.getGitShortHash(),
+                      ";triples=", numTriples.normal, "+", numTriples.internal,
+                      ";vocab=", index_.getVocab().size(),
+                      ";pso-bytes=", psoSize);
+}
+
+// _____________________________________________________________________________
+bool Server::restoreNamedResultCache() {
+  AD_CONTRACT_CHECK(namedResultCacheFile_.has_value());
+  const std::string& file = namedResultCacheFile_.value();
+  if (!std::filesystem::exists(file)) {
+    AD_LOG_INFO << "No persisted named result cache found at \"" << file
+                << "\", starting with an empty named result cache"
+                << std::endl;
+    return false;
+  }
+  AD_LOG_INFO << "Restoring the named result cache from \"" << file << "\" ..."
+              << std::endl;
+  ad_utility::Timer timer{ad_utility::Timer::Started};
+  try {
+    ad_utility::serialization::FileReadSerializer serializer{file};
+    std::string marker;
+    serializer >> marker;
+    if (marker != namedResultCacheFileBegin) {
+      AD_THROW("The file is not a persisted named result cache");
+    }
+    std::string fingerprint;
+    serializer >> fingerprint;
+    auto expected = namedResultCacheFingerprint();
+    if (fingerprint != expected) {
+      AD_THROW(absl::StrCat(
+          "The persisted named result cache does not match the loaded index "
+          "or this QLever build (persisted: \"",
+          fingerprint, "\", current: \"", expected, "\")"));
+    }
+    namedResultCache_.readFromSerializer(serializer, allocator_,
+                                         *index_.getBlankNodeManager());
+    serializer >> marker;
+    if (marker != namedResultCacheFileEnd) {
+      AD_THROW("The persisted named result cache is incomplete");
+    }
+  } catch (const std::exception& e) {
+    // Never serve a partially restored cache.
+    namedResultCache_.clear();
+    AD_LOG_ERROR << "Could not restore the named result cache from \"" << file
+                 << "\": " << e.what()
+                 << ". Starting with an empty named result cache, the results "
+                    "have to be pinned again"
+                 << std::endl;
+    return false;
+  }
+  AD_LOG_INFO << "Restored " << namedResultCache_.numEntries()
+              << " named result(s) in " << timer.msecs().count() << " ms"
+              << std::endl;
+  return true;
+}
+
+// _____________________________________________________________________________
+size_t Server::persistNamedResultCache() const {
+  AD_CONTRACT_CHECK(namedResultCacheFile_.has_value());
+  if (namedResultCache_.numEntries() == 0) {
+    throw std::runtime_error(
+        "The named result cache is empty, there is nothing to persist");
+  }
+  const std::string& file = namedResultCacheFile_.value();
+  // A unique temporary name makes concurrent writers safe: each of them
+  // writes its own complete file, and the last `rename` wins atomically.
+  std::string tmpFile = absl::StrCat(
+      file, ".tmp.", ::getpid(), ".",
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  AD_LOG_INFO << "Persisting " << namedResultCache_.numEntries()
+              << " named result(s) to \"" << file << "\" ..." << std::endl;
+  ad_utility::Timer timer{ad_utility::Timer::Started};
+  try {
+    {
+      ad_utility::serialization::FileWriteSerializer serializer{tmpFile};
+      serializer << std::string{namedResultCacheFileBegin};
+      serializer << namedResultCacheFingerprint();
+      namedResultCache_.writeToSerializer(serializer);
+      serializer << std::string{namedResultCacheFileEnd};
+      serializer.close();
+    }
+    std::filesystem::rename(tmpFile, file);
+  } catch (...) {
+    std::error_code ec;
+    std::filesystem::remove(tmpFile, ec);
+    throw;
+  }
+  auto size = std::filesystem::file_size(file);
+  AD_LOG_INFO << "Persisted the named result cache (" << size << " bytes) in "
+              << timer.msecs().count() << " ms" << std::endl;
+  return size;
+}
+
+// _____________________________________________________________________________
 // _______________________________________
 nlohmann::json Server::composeCacheStatsJson() const {
   nlohmann::json result;
